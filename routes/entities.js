@@ -10,6 +10,10 @@ import { getRequiredRoles } from "../utils/roleGuard.js";
 import { toUIEnums, toPrismaEnums } from "../utils/enumMapper.js";
 import { sanitizeAndCoerce } from "../utils/payloadSanitizer.js";
 import { sendEmail } from "../services/email.js";
+import {
+  buildTeacherAssignmentScope,
+  parseJsonStringList,
+} from "../utils/assignmentAccess.js";
 
 const router = Router();
 
@@ -210,6 +214,67 @@ function omitResultTokenSnapshot(record, model) {
 function isStaffUser(req) {
   return [req.user?.role, ...(Array.isArray(req.user?.roles) ? req.user.roles : [])]
     .some((role) => ["admin", "teacher", "head_teacher", "principal", "director"].includes(String(role || "").toLowerCase()));
+}
+
+async function getTeacherAssignmentScope(req) {
+  if (userHasAnyRole(req, ["admin", "principal", "head teacher", "director"])) return null;
+  if (!userHasAnyRole(req, ["teacher"])) return null;
+
+  const teacherConditions = [
+    ...(req.user?.profile_id ? [{ id: req.user.profile_id }] : []),
+    ...(req.user?.teacher_id ? [{ id: req.user.teacher_id }] : []),
+    ...(req.user?.id ? [{ id: req.user.id }] : []),
+    ...(req.user?.staff_id ? [{ staff_id: req.user.staff_id }] : []),
+    ...(req.user?.username ? [{ staff_id: req.user.username }] : []),
+    ...(req.user?.email ? [{ email: { equals: req.user.email, mode: "insensitive" } }] : []),
+  ];
+  const teacher = teacherConditions.length
+    ? await prisma.teacher.findFirst({ where: { OR: teacherConditions } })
+    : null;
+  if (!teacher) return { id: { in: [] } };
+
+  const assignedSubjects = parseJsonStringList(teacher.assigned_subjects);
+  const subjectConditions = [
+    { teacher_id: { in: [teacher.id, teacher.staff_id].filter(Boolean) } },
+    ...(assignedSubjects.length
+      ? [
+          { id: { in: assignedSubjects } },
+          { name: { in: assignedSubjects } },
+          { code: { in: assignedSubjects } },
+        ]
+      : []),
+  ];
+  const allowedSubjects = await prisma.subject.findMany({
+    where: { status: "Active", OR: subjectConditions },
+  });
+  return buildTeacherAssignmentScope(teacher, allowedSubjects);
+}
+
+async function getTeacherAssignmentReadWhere(req, model, queryWhere = {}) {
+  const assignmentScope = await getTeacherAssignmentScope(req);
+  if (!assignmentScope) return null;
+  if (model === "Assignment") return assignmentScope;
+
+  let allowedAssignmentIds;
+  if (typeof queryWhere.assignment_id === "string") {
+    const allowedAssignment = await prisma.assignment.findFirst({
+      where: {
+        AND: [
+          assignmentScope,
+          { id: queryWhere.assignment_id },
+        ],
+      },
+      select: { id: true },
+    });
+    allowedAssignmentIds = allowedAssignment ? [allowedAssignment.id] : [];
+  } else {
+    const assignments = await prisma.assignment.findMany({
+      where: assignmentScope,
+      select: { id: true },
+    });
+    allowedAssignmentIds = assignments.map((assignment) => assignment.id);
+  }
+  return { assignment_id: { in: allowedAssignmentIds } };
 }
 
 async function getAttendanceTeacherScope(req) {
@@ -858,6 +923,12 @@ router.get(
           },
         });
       }
+      if (model === "Assignment" || model === "AssignmentSubmission") {
+        const assignmentScope = await getTeacherAssignmentReadWhere(req, model, where || {});
+        if (assignmentScope) {
+          where = where ? { AND: [where, assignmentScope] } : assignmentScope;
+        }
+      }
       const records = await db.findMany({ where, orderBy, take });
       return res.json(toUIEnums(records)
         .map((record) => omitResultTokenSnapshot(record, model))
@@ -958,6 +1029,15 @@ router.get(
           ];
         }
       }
+      if (model === "Assignment" || model === "AssignmentSubmission") {
+        const assignmentScope = await getTeacherAssignmentReadWhere(req, model, where);
+        if (assignmentScope) {
+          where.AND = [
+            ...(Array.isArray(where.AND) ? where.AND : where.AND ? [where.AND] : []),
+            assignmentScope,
+          ];
+        }
+      }
       const orderBy = parseSort(req.query._sort);
       const take = req.query._limit ? parseInt(req.query._limit) : undefined;
 
@@ -993,6 +1073,20 @@ router.get(
     try {
       const record = await db.findUnique({ where: { id: req.params.id } });
       if (!record) return res.status(404).json({ error: "Record not found." });
+      if (model === "Assignment" || model === "AssignmentSubmission") {
+        const assignmentScope = await getTeacherAssignmentReadWhere(
+          req,
+          model,
+          model === "AssignmentSubmission" ? { assignment_id: record.assignment_id } : {},
+        );
+        if (assignmentScope) {
+          const accessibleRecord = await db.findFirst({
+            where: { AND: [{ id: record.id }, assignmentScope] },
+            select: { id: true },
+          });
+          if (!accessibleRecord) return res.status(404).json({ error: "Record not found." });
+        }
+      }
       if (model === "Attendance") {
         const attendanceScope = await getAttendanceTeacherScope(req);
         if (attendanceScope && record.class !== attendanceScope.className) {
