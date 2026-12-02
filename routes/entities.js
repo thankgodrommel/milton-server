@@ -12,7 +12,6 @@ import { sanitizeAndCoerce } from "../utils/payloadSanitizer.js";
 import { sendEmail } from "../services/email.js";
 import {
   buildTeacherAssignmentScope,
-  isTeacherAssignmentInScope,
   parseJsonStringList,
 } from "../utils/assignmentAccess.js";
 
@@ -217,7 +216,7 @@ function isStaffUser(req) {
     .some((role) => ["admin", "teacher", "head_teacher", "principal", "director"].includes(String(role || "").toLowerCase()));
 }
 
-async function getTeacherAssignmentContext(req) {
+async function getTeacherAssignmentScope(req) {
   if (userHasAnyRole(req, ["admin", "principal", "head teacher", "director"])) return null;
   if (!userHasAnyRole(req, ["teacher"])) return null;
 
@@ -232,13 +231,7 @@ async function getTeacherAssignmentContext(req) {
   const teacher = teacherConditions.length
     ? await prisma.teacher.findFirst({ where: { OR: teacherConditions } })
     : null;
-  if (!teacher) {
-    return {
-      teacher: null,
-      subjects: [],
-      where: { id: { in: [] } },
-    };
-  }
+  if (!teacher) return { id: { in: [] } };
 
   const assignedSubjects = parseJsonStringList(teacher.assigned_subjects);
   const subjectConditions = [
@@ -254,25 +247,11 @@ async function getTeacherAssignmentContext(req) {
   const allowedSubjects = await prisma.subject.findMany({
     where: { status: "Active", OR: subjectConditions },
   });
-  const ownerIds = [...new Set([
-    teacher.id,
-    teacher.staff_id,
-    req.user?.profile_id,
-    req.user?.teacher_id,
-    req.user?.id,
-    req.user?.staff_id,
-    req.user?.username,
-  ].filter(Boolean))];
-  return {
-    teacher,
-    subjects: allowedSubjects,
-    where: buildTeacherAssignmentScope(teacher, allowedSubjects, ownerIds),
-  };
+  return buildTeacherAssignmentScope(teacher, allowedSubjects);
 }
 
 async function getTeacherAssignmentReadWhere(req, model, queryWhere = {}) {
-  const context = await getTeacherAssignmentContext(req);
-  const assignmentScope = context?.where || null;
+  const assignmentScope = await getTeacherAssignmentScope(req);
   if (!assignmentScope) return null;
   if (model === "Assignment") return assignmentScope;
 
@@ -1193,20 +1172,6 @@ router.post(
         ...rawData
       } = req.body;
 
-      if (model === "Assignment") {
-        const teacherContext = await getTeacherAssignmentContext(req);
-        if (teacherContext) {
-          if (!teacherContext.teacher) {
-            return res.status(403).json({ error: "Teacher profile could not be verified." });
-          }
-          if (!isTeacherAssignmentInScope(teacherContext.teacher, teacherContext.subjects, rawData)) {
-            return res.status(403).json({ error: "You can only create assignments for your assigned classes or subjects." });
-          }
-          rawData.teacher_id = teacherContext.teacher.id;
-          rawData.teacher_name = `${teacherContext.teacher.first_name || ""} ${teacherContext.teacher.last_name || ""}`.trim();
-        }
-      }
-
       if (["Calendar", "Timetable"].includes(model) && rawData.status === undefined) {
         rawData.status = "Draft";
       }
@@ -1549,31 +1514,6 @@ router.patch(
 
       if (model === "Assignment") {
         const existingAssignment = await prisma.assignment.findUnique({ where: { id } });
-        const teacherContext = await getTeacherAssignmentContext(req);
-        if (teacherContext) {
-          if (!teacherContext.teacher || !existingAssignment) {
-            return res.status(404).json({ error: "Record not found." });
-          }
-          const accessibleAssignment = await prisma.assignment.findFirst({
-            where: {
-              AND: [
-                { id },
-                teacherContext.where,
-              ],
-            },
-            select: { id: true },
-          });
-          if (!accessibleAssignment) return res.status(404).json({ error: "Record not found." });
-          if (!isTeacherAssignmentInScope(
-            teacherContext.teacher,
-            teacherContext.subjects,
-            { ...existingAssignment, ...rawData },
-          )) {
-            return res.status(403).json({ error: "You can only keep assignments within your assigned classes or subjects." });
-          }
-          rawData.teacher_id = teacherContext.teacher.id;
-          rawData.teacher_name = `${teacherContext.teacher.first_name || ""} ${teacherContext.teacher.last_name || ""}`.trim();
-        }
         if (existingAssignment) {
           const currentDueDate = existingAssignment.due_date
             ? new Date(existingAssignment.due_date.includes("T") ? existingAssignment.due_date : `${existingAssignment.due_date}T23:59:59`)
@@ -1663,33 +1603,6 @@ router.patch(
       }
 
       if (model === "AssignmentSubmission") {
-        if (userHasAnyRole(req, ["teacher"])) {
-          const existingSubmission = await prisma.assignmentSubmission.findUnique({ where: { id } });
-          if (!existingSubmission) return res.status(404).json({ error: "Submission not found." });
-          if (
-            (rawData.assignment_id !== undefined && rawData.assignment_id !== existingSubmission.assignment_id) ||
-            (rawData.student_id !== undefined && rawData.student_id !== existingSubmission.student_id)
-          ) {
-            return res.status(403).json({ error: "A teacher cannot move a submission between assignments or students." });
-          }
-          const assignmentScope = await getTeacherAssignmentReadWhere(
-            req,
-            "AssignmentSubmission",
-            { assignment_id: existingSubmission.assignment_id },
-          );
-          if (assignmentScope) {
-            const accessibleSubmission = await prisma.assignmentSubmission.findFirst({
-              where: {
-                AND: [
-                  { id },
-                  assignmentScope,
-                ],
-              },
-              select: { id: true },
-            });
-            if (!accessibleSubmission) return res.status(404).json({ error: "Submission not found." });
-          }
-        }
         if (!isStaffUser(req)) {
           const existingSub = await prisma.assignmentSubmission.findUnique({ where: { id } });
           if (!existingSub) return res.status(404).json({ error: "Submission not found." });
@@ -1868,22 +1781,6 @@ router.delete(
     if (!db) return res.status(404).json({ error: `Unknown entity: ${model}` });
 
     try {
-      if (model === "Assignment") {
-        const teacherContext = await getTeacherAssignmentContext(req);
-        if (teacherContext) {
-          if (!teacherContext.teacher) return res.status(404).json({ error: "Record not found." });
-          const accessibleAssignment = await prisma.assignment.findFirst({
-            where: {
-              AND: [
-                { id },
-                teacherContext.where,
-              ],
-            },
-            select: { id: true },
-          });
-          if (!accessibleAssignment) return res.status(404).json({ error: "Record not found." });
-        }
-      }
       if (model === "ResultToken") {
         return res.status(409).json({ error: "Issued result tokens cannot be deleted." });
       }

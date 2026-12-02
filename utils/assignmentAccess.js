@@ -9,7 +9,7 @@ export function parseJsonStringList(value) {
   }
 }
 
-export function buildTeacherAssignmentScope(teacher, allowedSubjects, ownerIds) {
+export function buildTeacherAssignmentScope(teacher, allowedSubjects) {
   const assignmentConditions = [];
   const assignedClasses = [...new Set([
     teacher.assigned_class,
@@ -37,34 +37,7 @@ export function buildTeacherAssignmentScope(teacher, allowedSubjects, ownerIds) 
     });
   }
 
-  return assignmentConditions.length && ownerIds.length
-    ? {
-        AND: [
-          { teacher_id: { in: ownerIds } },
-          { OR: assignmentConditions },
-        ],
-      }
+  return assignmentConditions.length
+    ? { OR: assignmentConditions }
     : { id: { in: [] } };
-}
-
-export function isTeacherAssignmentInScope(teacher, allowedSubjects, assignment) {
-  const assignedClasses = [
-    teacher.assigned_class,
-    teacher.form_teacher_class,
-  ].filter(Boolean);
-  if (assignedClasses.includes(assignment.class)) return true;
-
-  return allowedSubjects.some((subject) => {
-    const matchesSubject =
-      assignment.subject_id === subject.id ||
-      (subject.name && assignment.subject_name === subject.name) ||
-      (subject.code && assignment.subject_name === subject.code);
-    if (!matchesSubject) return false;
-
-    const subjectClasses = [
-      ...parseJsonStringList(subject.classes),
-      subject.class,
-    ].filter(Boolean);
-    return subjectClasses.length === 0 || subjectClasses.includes(assignment.class);
-  });
 }
