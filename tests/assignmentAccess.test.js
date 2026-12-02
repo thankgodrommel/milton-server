@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildTeacherAssignmentScope, parseJsonStringList } from "../utils/assignmentAccess.js";
+import {
+  buildTeacherAssignmentScope,
+  isTeacherAssignmentInScope,
+  parseJsonStringList,
+} from "../utils/assignmentAccess.js";
 
 test("assignment scope includes assigned classes and subjects only in their assigned classes", () => {
   const scope = buildTeacherAssignmentScope(
@@ -38,6 +42,28 @@ test("assigned subject without class restrictions remains limited to that subjec
       ],
     },
   );
+});
+
+test("assignment writes are limited to assigned classes or subjects", () => {
+  const teacher = { assigned_class: "Primary 4A", form_teacher_class: null };
+  const subjects = [{ id: "subject-1", name: "English", classes: ["JSS 1A"] }];
+
+  assert.equal(isTeacherAssignmentInScope(teacher, subjects, {
+    class: "Primary 4A",
+    subject_name: "Math",
+  }), true);
+  assert.equal(isTeacherAssignmentInScope(teacher, subjects, {
+    class: "JSS 1A",
+    subject_id: "subject-1",
+  }), true);
+  assert.equal(isTeacherAssignmentInScope(teacher, subjects, {
+    class: "JSS 1B",
+    subject_id: "subject-1",
+  }), false);
+  assert.equal(isTeacherAssignmentInScope(teacher, subjects, {
+    class: "Primary 4B",
+    subject_name: "Math",
+  }), false);
 });
 
 test("class-list parsing accepts arrays and JSON arrays, rejecting malformed values", () => {
