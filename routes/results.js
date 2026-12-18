@@ -5,6 +5,7 @@ import prisma from "../config/prisma.js";
 import { authenticate, authorize } from "../middleware/auth.js";
 import { toUIEnums, toPrismaEnums } from "../utils/enumMapper.js";
 import { buildResultSnapshot, repairResultSnapshot } from "../services/resultSnapshots.js";
+import { getOutstandingResultFees } from "../services/resultFeeEligibility.js";
 
 const router = Router();
 const TOKEN_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -98,6 +99,67 @@ router.post("/tokens/generate", authenticate, authorize("admin", "accountant"), 
     }
     console.error("[POST /api/results/tokens/generate]", err);
     return res.status(500).json({ error: "Could not generate result tokens: " + err.message });
+  }
+});
+
+router.post("/student/check", authenticate, authorize("student"), async (req, res) => {
+  try {
+    const term = String(req.body.term || "").trim();
+    const session = String(req.body.session || "").trim();
+    if (!term || !session) {
+      return res.status(400).json({ error: "Please select a term and session." });
+    }
+
+    const studentId = req.user?.profile_id || req.user?.id;
+    const student = studentId
+      ? await prisma.student.findUnique({ where: { id: studentId } })
+      : null;
+    if (!student) {
+      return res.status(404).json({ error: "Student profile not found." });
+    }
+
+    const prismaTerm = toPrismaEnums(term);
+    const [results, payments] = await Promise.all([
+      prisma.result.findMany({
+        where: { student_id: student.id, term: prismaTerm, session },
+      }),
+      prisma.schoolFeePayment.findMany({
+        where: {
+          term: prismaTerm,
+          session,
+          OR: [
+            { student_id: student.id },
+            ...(student.admission_number
+              ? [
+                  {
+                    admission_number: {
+                      equals: student.admission_number,
+                      mode: "insensitive",
+                    },
+                  },
+                  {
+                    student_id: {
+                      equals: student.admission_number,
+                      mode: "insensitive",
+                    },
+                  },
+                ]
+              : []),
+          ],
+        },
+      }),
+    ]);
+
+    if (getOutstandingResultFees(results, payments) > 0) {
+      return res.status(403).json({
+        error: "Please contact accountant or administrator.",
+      });
+    }
+
+    return res.json(toUIEnums(results));
+  } catch (err) {
+    console.error("[POST /api/results/student/check]", err);
+    return res.status(500).json({ error: "Could not verify fee payment status." });
   }
 });
 
